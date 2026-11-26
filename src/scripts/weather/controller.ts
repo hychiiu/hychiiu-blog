@@ -123,9 +123,9 @@ export function bindWeather({ document: doc, window: win, service, geolocation, 
     const item = tgl?.closest('.dock-item') ?? null;
     const dock = doc.querySelector<HTMLElement>('[data-dock]');
     open = false;
-    // Navigation must not abort a useful prefetch for the current city.
-    // In-panel search is abandoned by !open guards; a later load() still cancel()s.
-    if (reason !== 'nav') cancel();
+    // Navigation and a normal close must not abort a useful forecast for the
+    // selected city. In-panel search and locate are abandoned with the panel.
+    if (reason !== 'nav' && state.mode !== 'loading') cancel();
     if (panel()) panel()!.hidden = true;
     tgl?.setAttribute('aria-expanded', 'false');
     if (restore && hadFocus) focus(tgl);
@@ -221,7 +221,10 @@ export function bindWeather({ document: doc, window: win, service, geolocation, 
       state = { mode: 'error', message: errorMessage(error, 'weather.unavailable') };
       if (open) draw('[data-weather-action="retry"]', true);
     } finally {
-      if (ticket === generation) pendingWeather = undefined;
+      if (ticket === generation) {
+        pendingWeather = undefined;
+        active = undefined;
+      }
     }
   }
   if (selected) {
@@ -429,9 +432,10 @@ export function bindWeather({ document: doc, window: win, service, geolocation, 
   doc.addEventListener('astro:after-swap', () => {
     weatherDock.sync();
     if (!open && panel()) panel()!.innerHTML = '';
-    // A remembered city should keep a current Dock snapshot after in-site navigation.
-    // Do not start a second request while one is already in flight or the panel is open.
-    if (selected && !open && state.mode !== 'loading' && state.mode !== 'weather') void load(selected, manual);
+    // A remembered city should keep a current Dock snapshot after in-site
+    // navigation. load() reuses an in-flight request or a fresh cache, and
+    // starts a new request when the observation is stale or the cache expired.
+    if (selected && !open) void load(selected, manual);
   });
   win.addEventListener('resize', position);
 }

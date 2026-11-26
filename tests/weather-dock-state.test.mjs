@@ -274,7 +274,51 @@ test('successful snapshot survives ClientRouter navigation and language synchron
   s.event('astro:after-swap');
   assert.equal(s.button().getAttribute('aria-label'), '北京 · 晴 · 天气');
 });
-test('out-of-order or navigation-canceled success cannot roll back the Dock snapshot', async () => {
+test('a snapshot older than 60 minutes is prefetched again on after-swap and restores the Dock icon', async () => {
+  let now = 1_700_000_000_000,
+    fetches = 0;
+  const s = setup({
+    stored: savedCity,
+    now: () => now,
+    weather: async () => {
+      fetches++;
+      return { ...current, code: fetches === 1 ? 1000 : 1183, time: Math.floor(now / 1000) };
+    },
+  });
+  await tick();
+  expectGlyph(s, 'sun');
+  assert.equal(fetches, 1);
+  now += 60 * 60 * 1000 + 1;
+  s.event('astro:before-preparation');
+  s.event('astro:after-swap');
+  expectGlyph(s, 'unknown');
+  assert.equal(s.button().getAttribute('aria-label'), '天气');
+  await tick();
+  expectGlyph(s, 'rain');
+  assert.equal(fetches, 2);
+  assert.equal(s.document.querySelector('#weather-panel').hidden, true);
+  assert.equal(s.button().getAttribute('aria-expanded'), 'false');
+});
+test('toggle-close during prefetch does not abort the selected city, and after-swap still recovers', async () => {
+  const pending = [];
+  const s = setup({
+    stored: savedCity,
+    weather: () => new Promise((resolve) => pending.push(resolve)),
+  });
+  assert.equal(s.requests.weather, 1);
+  s.open();
+  s.open();
+  assert.equal(s.document.querySelector('#weather-panel').hidden, true);
+  assert.equal(s.requests.weather, 1, 'closing the panel must not abort the selected city forecast');
+  s.event('astro:after-swap');
+  assert.equal(s.requests.weather, 1, 'after-swap must reuse the in-flight selected-city request');
+  pending[0](current);
+  await tick();
+  expectGlyph(s, 'sun');
+  assert.equal(s.document.querySelector('#weather-panel').hidden, true);
+  assert.equal(s.button().getAttribute('aria-expanded'), 'false');
+});
+test('out-of-order success cannot roll back the Dock snapshot, and navigation still lets the current request finish', async () => {
   const pending = [];
   const s = setup({ weather: (place) => new Promise((resolve) => pending.push({ name: place.name, resolve })) });
   s.open();
