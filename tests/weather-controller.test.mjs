@@ -42,16 +42,20 @@ function setup(overrides = {}) {
   window.innerWidth = 1200;
   const calls = { weather: 0, search: 0, locate: 0, writes: [] };
   const storage = { getItem: () => null, setItem: (...x) => calls.writes.push(x), removeItem: () => {} };
-  const service = {
-    weather: async () => {
-      calls.weather++;
-      return weather;
-    },
-    search: async () => {
-      calls.search++;
-      return [city];
-    },
+  const impl = {
+    weather: async () => weather,
+    search: async () => [city],
     ...overrides.service,
+  };
+  const service = {
+    weather: async (...args) => {
+      calls.weather++;
+      return impl.weather(...args);
+    },
+    search: async (...args) => {
+      calls.search++;
+      return impl.search(...args);
+    },
   };
   const geo = {
     getCurrentPosition(_ok, fail) {
@@ -296,7 +300,7 @@ for (const code of [2, 3])
     assert.ok(s.document.querySelector('input'), 'native locate failure must keep the search form usable');
     assert.match(s.document.querySelector('#weather-panel').textContent, code === 3 ? /定位超时/ : /定位不可用/);
   });
-test('stored manual preference is lazy; unavailable local storage is harmless', async () => {
+test('stored manual preference prefetches the Dock and reuses that result when the panel opens; unavailable local storage is harmless', async () => {
   const s = setup({
     storage: {
       getItem: () => JSON.stringify(city),
@@ -306,7 +310,9 @@ test('stored manual preference is lazy; unavailable local storage is harmless', 
       removeItem() {},
     },
   });
-  assert.equal(s.calls.weather, 0);
+  await tick();
+  assert.equal(s.calls.weather, 1);
+  assert.equal(s.document.querySelector('#weather-panel').hidden, true);
   s.click('[data-weather-toggle]');
   await tick();
   assert.equal(s.calls.weather, 1);
@@ -338,7 +344,7 @@ test('newer city search wins even if older service ignores abort', async () => {
   await tick();
   assert.match(s.document.querySelector('[data-weather-city]').textContent, /London/);
 });
-test('navigation aborts pending request and late completion cannot reopen panel', async () => {
+test('navigation keeps a useful in-flight city forecast and late completion cannot reopen the panel', async () => {
   let resolveWeather, signal;
   const s = setup({
     service: {
@@ -353,11 +359,13 @@ test('navigation aborts pending request and late completion cannot reopen panel'
   await s.search();
   s.click('[data-weather-city]');
   s.event('astro:before-preparation');
-  assert.equal(signal.aborted, true);
+  assert.equal(signal.aborted, false, 'a useful city forecast must survive navigation close');
   resolveWeather(weather);
   await tick();
   assert.equal(s.document.querySelector('#weather-panel').hidden, true);
-  assert.deepEqual(s.calls.writes, []);
+  assert.equal(s.document.querySelector('[data-weather-toggle]').getAttribute('aria-expanded'), 'false');
+  // The completed forecast may persist the remembered city even after the panel closed.
+  assert.equal(s.calls.writes.length, 1);
 });
 test('search failures and no matches are explicit and can be resubmitted', async () => {
   let attempt = 0;
@@ -644,9 +652,12 @@ test('legacy stored GeoNames id is kept as a manual city but never sent as a Wea
       },
     },
   });
-  assert.equal(s.calls.weather, 0);
+  await tick();
+  assert.equal(s.calls.weather, 1);
+  assert.equal(s.document.querySelector('#weather-panel').hidden, true);
   s.click('[data-weather-toggle]');
   await tick();
+  assert.equal(s.calls.weather, 1);
   assert.equal(places.length, 1);
   assert.equal(places[0].name, '北京');
   assert.equal(places[0].id, undefined);

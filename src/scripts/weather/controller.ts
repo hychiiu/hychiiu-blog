@@ -6,11 +6,13 @@ import { afterWeatherPanelClose, pointerIsOnItem, refreshDockTooltip } from '../
 import { createWeatherDock } from './dock-state.ts';
 import {
   isCurrentStale,
+  isWeatherApiPlace,
   persistablePlace,
   readStoredPlace,
   validPlace,
   WeatherRequestError,
   type Place,
+  type Weather,
   type WeatherLang,
   type WeatherService,
 } from './service.ts';
@@ -22,12 +24,14 @@ type Host = {
   service: WeatherService;
   geolocation?: Pick<Geolocation, 'getCurrentPosition'>;
   storage?: Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
+  now?: () => number;
 };
 const bound = new WeakSet<Document>();
-export function bindWeather({ document: doc, window: win, service, geolocation, storage }: Host) {
+export function bindWeather({ document: doc, window: win, service, geolocation, storage, now: nowFn }: Host) {
   if (bound.has(doc)) return;
   bound.add(doc);
-  const weatherDock = createWeatherDock(doc);
+  const clock = nowFn ?? Date.now;
+  const weatherDock = createWeatherDock(doc, { now: clock });
   weatherDock.sync();
   const panel = () => doc.querySelector<HTMLElement>('#weather-panel');
   const trigger = () => doc.querySelector<HTMLButtonElement>('[data-weather-toggle]');
@@ -65,7 +69,9 @@ export function bindWeather({ document: doc, window: win, service, geolocation, 
     manual = false,
     open = false,
     generation = 0,
-    active: AbortController | undefined;
+    active: AbortController | undefined,
+    pendingWeather: Promise<Weather> | undefined,
+    fetchedAt = 0;
   let retry: () => void = () => {};
   try {
     const p = readStoredPlace(JSON.parse(storage?.getItem(weatherConfig.storageKey) ?? 'null'));
@@ -80,6 +86,7 @@ export function bindWeather({ document: doc, window: win, service, geolocation, 
     generation++;
     active?.abort();
     active = undefined;
+    pendingWeather = undefined;
   };
   const focus = (el: HTMLElement | null | undefined) => el?.focus({ preventScroll: true });
   let composing = false;
@@ -116,7 +123,9 @@ export function bindWeather({ document: doc, window: win, service, geolocation, 
     const item = tgl?.closest('.dock-item') ?? null;
     const dock = doc.querySelector<HTMLElement>('[data-dock]');
     open = false;
-    cancel();
+    // Navigation must not abort a useful prefetch for the current city.
+    // In-panel search is abandoned by !open guards; a later load() still cancel()s.
+    if (reason !== 'nav') cancel();
     if (panel()) panel()!.hidden = true;
     tgl?.setAttribute('aria-expanded', 'false');
     if (restore && hadFocus) focus(tgl);
@@ -144,21 +153,53 @@ export function bindWeather({ document: doc, window: win, service, geolocation, 
     };
     draw('input');
   }
+  /**
+   * Fetch weather for a remembered or just-chosen place.
+   * When the panel is closed this updates only the Dock snapshot (prefetch);
+   * opening the panel later reuses the same in-flight or cached request.
+   * Navigation may close the panel, but must not abort a useful prefetch.
+   */
+  const samePlace = (a: Place, b: Place) =>
+    (isWeatherApiPlace(a) && isWeatherApiPlace(b) && a.id === b.id) ||
+    (a.latitude === b.latitude && a.longitude === b.longitude);
   async function load(place: Place, isManual: boolean, preserveOutsideFocus = false) {
-    cancel();
+    // Only a still-running request is in-flight. A finished result is reused
+    // below when it is inside the ten-minute cache and the observation is fresh.
+    const inFlight =
+      !!active && !active.signal.aborted && state.mode === 'loading' && selected && samePlace(place, selected);
+    const alreadyReady =
+      state.mode === 'weather' &&
+      state.place &&
+      samePlace(place, state.place) &&
+      state.weather &&
+      !isCurrentStale(state.weather, clock()) &&
+      clock() - fetchedAt < weatherConfig.cacheMs;
+    if (alreadyReady) {
+      selected = place;
+      manual = isManual;
+      if (open) draw('[data-weather-action="manual"]', preserveOutsideFocus);
+      return;
+    }
+    if (!inFlight) {
+      cancel();
+      active = new AbortController();
+      selected = place;
+      manual = isManual;
+      state = { mode: 'loading' };
+      pendingWeather = service.weather(place, active.signal);
+    } else {
+      selected = place;
+      manual = isManual;
+    }
     const ticket = generation;
-    active = new AbortController();
-    selected = place;
-    manual = isManual;
-    state = { mode: 'loading' };
-    draw('[data-weather-action="manual"]', preserveOutsideFocus);
+    if (open) draw('[data-weather-action="manual"]', preserveOutsideFocus);
     retry = () => {
-      void load(place, isManual);
+      void load(place, isManual, preserveOutsideFocus);
     };
     try {
-      const weather = await service.weather(place, active.signal);
-      if (ticket !== generation || !open) return;
-      if (isCurrentStale(weather, Date.now())) throw new WeatherRequestError('WEATHER_UNAVAILABLE');
+      const weather = await (pendingWeather ?? service.weather(place, active!.signal));
+      if (ticket !== generation) return;
+      if (isCurrentStale(weather, clock())) throw new WeatherRequestError('WEATHER_UNAVAILABLE');
       if (isManual) {
         try {
           const saved = persistablePlace(place);
@@ -171,13 +212,22 @@ export function bindWeather({ document: doc, window: win, service, geolocation, 
       }
       weatherDock.success(place, weather);
       state = { mode: 'weather', place, weather };
-      draw('[data-weather-action="manual"]', true);
+      fetchedAt = clock();
+      if (open) draw('[data-weather-action="manual"]', true);
     } catch (error) {
-      if (ticket !== generation || !open) return;
+      if (ticket !== generation) return;
+      if (error instanceof DOMException && error.name === 'AbortError') return;
       weatherDock.failed();
       state = { mode: 'error', message: errorMessage(error, 'weather.unavailable') };
-      draw('[data-weather-action="retry"]', true);
+      if (open) draw('[data-weather-action="retry"]', true);
+    } finally {
+      if (ticket === generation) pendingWeather = undefined;
     }
+  }
+  if (selected) {
+    // Remembered cities may refresh the Dock in the background; never auto-open
+    // the panel, never change aria-expanded, and never request native location.
+    void load(selected, manual);
   }
   function locate() {
     cancel();
@@ -379,6 +429,9 @@ export function bindWeather({ document: doc, window: win, service, geolocation, 
   doc.addEventListener('astro:after-swap', () => {
     weatherDock.sync();
     if (!open && panel()) panel()!.innerHTML = '';
+    // A remembered city should keep a current Dock snapshot after in-site navigation.
+    // Do not start a second request while one is already in flight or the panel is open.
+    if (selected && !open && state.mode !== 'loading' && state.mode !== 'weather') void load(selected, manual);
   });
   win.addEventListener('resize', position);
 }

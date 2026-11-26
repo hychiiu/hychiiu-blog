@@ -20,7 +20,7 @@ const current = {
 };
 const tick = () => new Promise((r) => setTimeout(r, 0));
 const normalized = (svg) => parseHTML(`<div>${svg}</div>`).document.querySelector('div').innerHTML;
-function setup({ weather = async () => current, service, stored = null } = {}) {
+function setup({ weather = async () => current, service, stored = null, now } = {}) {
   const { document, window } = parseHTML(
     `<html data-lang="zh"><body><nav data-dock><span data-dock-floating-tip></span><ul data-dock-list><li><button data-weather-toggle class="dock-btn" aria-expanded="false" data-label-zh="天气" data-label-en="Weather" aria-label="天气">${dockWeatherIcon()}</button><span class="dock-tip">天气</span></li><li><button data-theme-toggle><svg id="theme-sun"></svg></button></li></ul></nav><section id="weather-panel" hidden></section></body></html>`,
   );
@@ -64,6 +64,7 @@ function setup({ weather = async () => current, service, stored = null } = {}) {
         requests.writes++;
       },
     },
+    now,
   });
   const click = (selector) => {
     const el = document.querySelector(selector);
@@ -97,6 +98,124 @@ test('neutral SSR/initialization and first open do not request weather/location 
   assert.deepEqual(s.requests, { weather: 0, search: 0, locate: 0, writes: 0 });
   assert.equal(s.document.querySelector('[data-theme-toggle]').innerHTML, theme);
   assert.equal(s.button().hasAttribute('aria-current'), false);
+});
+const savedCity = JSON.stringify({
+  provider: 'weatherapi',
+  id: 458816,
+  name: '北京',
+  latitude: 39.9,
+  longitude: 116.4,
+});
+test('a saved city prefetches weather into the Dock icon without opening the panel', async () => {
+  const s = setup({ stored: savedCity });
+  assert.equal(s.document.querySelector('#weather-panel').hidden, true);
+  assert.equal(s.button().getAttribute('aria-expanded'), 'false');
+  expectGlyph(s, 'unknown');
+  await tick();
+  expectGlyph(s, 'sun');
+  assert.equal(s.button().getAttribute('aria-label'), '北京 · 晴 · 天气');
+  assert.equal(s.document.querySelector('.dock-tip').textContent, '北京 · 晴 · 天气');
+  assert.equal(s.document.querySelector('#weather-panel').hidden, true);
+  assert.equal(s.button().getAttribute('aria-expanded'), 'false');
+  assert.equal(s.requests.weather, 1);
+  assert.equal(s.requests.locate, 0);
+});
+test('no saved city keeps the default Dock icon and does not request weather or location', async () => {
+  const s = setup();
+  await tick();
+  expectGlyph(s, 'unknown');
+  assert.deepEqual(s.requests, { weather: 0, search: 0, locate: 0, writes: 0 });
+});
+test('prefetch failure marks the Dock unavailable without opening the panel', async () => {
+  const s = setup({
+    stored: savedCity,
+    weather: async () => {
+      throw Error('offline');
+    },
+  });
+  await tick();
+  expectGlyph(s, 'unknown');
+  assert.equal(s.button().getAttribute('aria-label'), '天气暂不可用');
+  assert.equal(s.document.querySelector('#weather-panel').hidden, true);
+  assert.equal(s.button().getAttribute('aria-expanded'), 'false');
+  assert.equal(s.requests.locate, 0);
+});
+test('opening the panel during prefetch reuses the in-flight result instead of starting a second request', async () => {
+  let release;
+  const s = setup({
+    stored: savedCity,
+    weather: () =>
+      new Promise((resolve) => {
+        release = resolve;
+      }),
+  });
+  assert.equal(s.requests.weather, 1, 'prefetch must already be in flight');
+  s.open();
+  assert.equal(s.requests.weather, 1, 'opening the panel must reuse the in-flight prefetch');
+  release(current);
+  await tick();
+  expectGlyph(s, 'sun');
+  assert.match(s.document.querySelector('#weather-panel').textContent, /北京/);
+  assert.equal(s.requests.weather, 1);
+});
+test('navigation during prefetch does not cancel a useful background request or open the panel', async () => {
+  let release;
+  const s = setup({
+    stored: savedCity,
+    weather: () =>
+      new Promise((resolve) => {
+        release = resolve;
+      }),
+  });
+  assert.equal(s.requests.weather, 1);
+  s.event('astro:before-preparation');
+  s.event('astro:after-swap');
+  release(current);
+  await tick();
+  expectGlyph(s, 'sun');
+  assert.equal(s.document.querySelector('#weather-panel').hidden, true);
+  assert.equal(s.button().getAttribute('aria-expanded'), 'false');
+  assert.equal(s.requests.weather, 1);
+});
+test('stale prefetch observations do not stay on the Dock, and a later open may fetch again', async () => {
+  let now = 1_700_000_000_000,
+    fetches = 0;
+  const clock = () => now;
+  const service = createWeatherService({
+    now: clock,
+    fetcher: async () => ({
+      ok: true,
+      json: async () => {
+        fetches++;
+        return {
+          provider: 'weatherapi',
+          weather: {
+            provider: 'weatherapi',
+            temperature: 18,
+            code: fetches === 1 ? 1000 : 1183,
+            isDay: true,
+            high: 21,
+            low: 14,
+            time: Math.floor(now / 1000) - (fetches === 1 ? 3601 : 0),
+            timezone: 'Asia/Shanghai',
+            humidity: 60,
+            windKph: 12,
+            windDegree: 90,
+          },
+        };
+      },
+    }),
+  });
+  const s = setup({ service, stored: savedCity, now: clock });
+  await tick();
+  expectGlyph(s, 'unknown');
+  assert.equal(s.button().getAttribute('aria-label'), '天气暂不可用');
+  assert.equal(fetches, 1);
+  now += 600001;
+  s.open();
+  await tick();
+  expectGlyph(s, 'rain');
+  assert.equal(fetches, 2);
 });
 for (const isDay of [true, false])
   test(`successful clear ${isDay ? 'day' : 'night'} updates Dock and both localized labels atomically`, async () => {
@@ -173,8 +292,9 @@ test('out-of-order or navigation-canceled success cannot roll back the Dock snap
   s.event('astro:before-preparation');
   pending[2].resolve(current);
   await tick();
-  expectGlyph(s, 'snow');
-  assert.match(s.button().getAttribute('aria-label'), /^London/);
+  expectGlyph(s, 'sun');
+  assert.match(s.button().getAttribute('aria-label'), /^北京/);
+  assert.equal(s.document.querySelector('#weather-panel').hidden, true);
 });
 test('unknown code is neutral with honest localized conditions rather than fake clear sky', async () => {
   const s = setup({ weather: async () => ({ ...current, code: 999 }) });
@@ -183,11 +303,12 @@ test('unknown code is neutral with honest localized conditions rather than fake 
   expectGlyph(s, 'unknown');
   assert.equal(s.button().getAttribute('aria-label'), '北京 · 天气未知 · 天气');
 });
-test('existing real service cache is used on reopen and refreshed only on expired open; reload stays neutral', async () => {
-  let now = 0,
+test('existing real service cache is used on reopen and refreshed only on expired open; a new session prefetches again', async () => {
+  let now = 1_700_000_000_000,
     fetches = 0;
+  const clock = () => now;
   const service = createWeatherService({
-    now: () => now,
+    now: clock,
     fetcher: async () => ({
       ok: true,
       json: async () => {
@@ -201,7 +322,7 @@ test('existing real service cache is used on reopen and refreshed only on expire
             isDay: true,
             high: 21,
             low: 14,
-            time: Math.floor(Date.now() / 1000),
+            time: Math.floor(now / 1000),
             timezone: 'Asia/Shanghai',
             humidity: 60,
             windKph: 12,
@@ -212,10 +333,7 @@ test('existing real service cache is used on reopen and refreshed only on expire
     }),
   });
   const stored = JSON.stringify({ name: '北京', latitude: 39.9, longitude: 116.4 });
-  const s = setup({ service, stored });
-  expectGlyph(s, 'unknown');
-  assert.equal(fetches, 0);
-  s.open();
+  const s = setup({ service, stored, now: clock });
   await tick();
   expectGlyph(s, 'sun');
   assert.equal(fetches, 1);
@@ -224,16 +342,16 @@ test('existing real service cache is used on reopen and refreshed only on expire
   await tick();
   expectGlyph(s, 'sun');
   assert.equal(fetches, 1);
-  s.open();
-  now = 600001;
+  now += 600001;
   assert.equal(fetches, 1, 'no polling or closed-panel refresh');
   s.open();
   await tick();
   expectGlyph(s, 'rain');
   assert.equal(fetches, 2);
-  const fresh = setup({ service, stored });
-  expectGlyph(fresh, 'unknown');
-  assert.equal(fetches, 2, 'full reload does not eagerly fetch remembered city');
+  const fresh = setup({ service, stored, now: clock });
+  await tick();
+  expectGlyph(fresh, 'rain');
+  assert.equal(fetches, 2, 'a new session in the same service reuses the ten-minute cache');
 });
 
 test('dock snapshot of an observation older than 60 minutes is cleared on sync without fetching', async () => {
