@@ -78,15 +78,27 @@ test('language control uses the approved translate glyph and never writes 中/EN
   const dock = read('src/components/Dock.astro');
   const script = read('src/scripts/dock.ts');
   const icon = read('src/components/Icon.astro');
+  const glyph = icon.match(/'lang-translate':\s*'([^']*)'/)?.[1] ?? '';
   assert.match(icon, /'lang-translate':/);
-  assert.match(icon, /M4\.1 18L7\.7 6\.7L11\.3 18/);
-  assert.match(icon, /M13\.3 11\.35L20\.8 18\.2/);
   assert.match(dock, /name="lang-translate"/);
+  // v12 traits: unique cut mask, opposite arc arrows, no runtime font, no preview cross.
+  assert.match(glyph, /id="lang-translate-cut"/);
+  assert.match(glyph, /stroke-width="1\.25"/);
+  assert.match(glyph, /A8\.22 8\.22 0 0 1 17\.61 6\.88/);
+  assert.doesNotMatch(glyph, /font-family|@font-face/);
+  assert.doesNotMatch(glyph, /#f80|#ff7|#ffa500|orange/i);
+  // The retired crossed A/文 stroke mark must not return.
+  assert.doesNotMatch(glyph, /M4\.1 18L7\.7 6\.7L11\.3 18/);
+  assert.doesNotMatch(glyph, /M13\.3 11\.35L20\.8 18\.2/);
   assert.doesNotMatch(dock, /data-glyph/);
   assert.doesNotMatch(script, /data-glyph/);
   assert.doesNotMatch(script, /locales\[other\]\.short/);
   assert.match(script, /langLink\.hreflang/);
   assert.match(script, /dataset\.setLang/);
+  // syncDock may refresh tip textContent, but must not rewrite the language SVG.
+  assert.doesNotMatch(script, /lang-translate/);
+  assert.doesNotMatch(script, /querySelectorAll\([^)]*svg/);
+  assert.doesNotMatch(script, /innerHTML/);
 });
 
 test('desktop tooltip channels are independent and reduced-motion tips do not slide 4px', () => {
